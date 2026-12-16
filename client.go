@@ -158,6 +158,26 @@ func (client *Client) CurrentAddress() string {
 	return client.opt.TCPAddress
 }
 
+// PoolStats 是连接池当前状态的只读快照，供调用方观测建池进度与负载。
+type PoolStats struct {
+	Size  int // 配置的池容量（WithPoolSize，默认 3）
+	Idle  int // 池内空闲连接数
+	InUse int // 当前借出中的连接数
+}
+
+// PoolStats 返回连接池当前状态快照。
+//
+// 本方法无业务入参；`Idle + InUse` 即已建成的连接总数，池补满时等于 `Size`。客户端为空或
+// 尚未建池时返回零值；并发安全。
+func (client *Client) PoolStats() PoolStats {
+	if client == nil || client.opt == nil {
+		return PoolStats{}
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	return PoolStats{Size: client.opt.PoolSize, Idle: len(client.pool), InUse: client.inUse}
+}
+
 // ProbeHosts 并发探测客户端已配置的全部地址，返回按可达性优先、同可达时延迟从低到高排序的
 // 探测结果；每条结果含地址、可达标志与拨号往返耗时，不可达条目同时携带失败原因。
 //

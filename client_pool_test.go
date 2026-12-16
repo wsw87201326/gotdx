@@ -443,3 +443,42 @@ func TestEmptyNodeSwitchFlagIndependent(t *testing.T) {
 			enabled.opt.PoolSize, enabled.opt.DisableEmptyNodeSwitch)
 	}
 }
+
+// TestPoolStats 验证 PoolStats 返回的配置容量与建池后的空闲/借出计数一致。
+func TestPoolStats(t *testing.T) {
+	addr, stop := fakeTDXServer(t, 0)
+	defer stop()
+
+	c := New(WithTCPAddress(addr), WithTimeoutSec(5), WithTCPAddressPool(), WithPoolSize(2))
+	if st := c.PoolStats(); st.Size != 2 || st.Idle != 0 || st.InUse != 0 {
+		t.Fatalf("before connect want Size=2 Idle=0 InUse=0, got %+v", st)
+	}
+	if _, err := c.Connect(); err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	defer c.Disconnect()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		st := c.PoolStats()
+		if st.Idle == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pool not filled in time: %+v", st)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	pc, err := c.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := c.PoolStats(); st.InUse != 1 || st.Idle != 1 {
+		t.Fatalf("after acquire want Idle=1 InUse=1, got %+v", st)
+	}
+	c.release(pc)
+	if st := c.PoolStats(); st.InUse != 0 || st.Idle != 2 {
+		t.Fatalf("after release want Idle=2 InUse=0, got %+v", st)
+	}
+}

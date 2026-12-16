@@ -417,6 +417,7 @@ sub.Subscribe(
 | MAC 协议 | 板块列表、成分股、成分报价、动态成分报价、批量股票报价、单只快照、逐笔成交、竞价、多日分时、股票摘要、资金流向、服务端交易时段、K线偏移信息、文件查询/下载、市场监控、所属板块、统一 K 线 | `MACBoardList`, `MACBoardMembers`, `MACBoardMembersWithSort`, `MACBoardMembersQuotes`, `MACBoardMembersQuotesWithSort`, `MACBoardMembersQuotesDynamic`, `MACBoardMembersQuotesDynamicWithFilter`, `MACSymbolQuotes`, `MACQuotes`, `MACTransactions`, `MACAuction`, `MACTickCharts`, `MACSymbolInfo`, `MACCapitalFlow`, `MACServerInfo`, `MACKLineOffset`, `MACMarketMonitor`, `MACSymbolBars` |
 | ICFQS HTTP | 主题投资、主题行情、批量行情、龙虎榜、每日复盘等 TQLEX/JSON 原始接口 | `NewICFQS`, `PostTQL`, `ICFQSTopicListRaw`, `ICFQSQuotesBatchRaw`, `ICFQSMRFPRaw` |
 | 协议调试 | 原始协议响应、扩展实验接口、网页查看器 | `MainTodoB`, `MainClient26AD`, `ExExperiment2487`, `cmd/webviewer` |
+| 日线服务 | 本地 HTTP sidecar：分页拉取未复权日线、进程内/落盘缓存、上游失败回退 | `cmd/tdx-kline-service` |
 
 ## 项目结构
 
@@ -427,6 +428,7 @@ sub.Subscribe(
 - `client_mac.go`: MAC 协议接口。
 - `client_unified.go` / `client_goods.go`: `Stock* / Ex* / MAC* / Goods*` 高阶统一入口。
 - `cmd/webviewer/`: 浏览器调试界面。
+- `cmd/tdx-kline-service/`: 本地日线 HTTP sidecar（`GET /health`、`GET /api/tdx-kline`）。
 - `examples/`: 可直接运行的示例。
 
 <a id="examples"></a>
@@ -789,6 +791,43 @@ for _, item := range items {
 - `ICFQSLHBDetailRaw`, `ICFQSYYBDetailRaw`, `ICFQSYZDetailRaw`, `ICFQSMRFPRaw`, `ICFQSMRFPLatestDateRaw`
 
 </details>
+
+<a id="tdx-kline-service"></a>
+## tdx-kline-service（日线 sidecar）
+
+`cmd/tdx-kline-service` 是一个仅监听本机回环地址（默认 `127.0.0.1:9997`）的小型 HTTP 服务，
+把主站未复权日线 `StockHistoryKLine` 包成两个端点，供上游服务按需拉取。它负责 `gotdx` 本身
+不做的事：超长区间自动正向翻页（服务端单次最多 1000 根且只返回区间内最早的一段）、区间无
+交易日（`200 []`）与代码无任何历史（`404`）的区分、上游失败时的陈旧缓存回退，以及并发上限
+与连接池匹配。
+
+```bash
+# 构建（单文件，无外部依赖）
+go build -o tdx-kline-service.exe ./cmd/tdx-kline-service
+
+# 运行：监听地址 / 缓存目录可由环境变量覆盖
+TDX_KLINE_ADDR=127.0.0.1:9997 TDX_KLINE_CACHE_DIR=./cache ./tdx-kline-service.exe
+```
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `TDX_KLINE_ADDR` | `127.0.0.1:9997` | HTTP 监听地址（只应绑定本机回环） |
+| `TDX_KLINE_CACHE_DIR` | exe 同级 `cache/` | 按查询窗口落盘的 JSON 缓存目录；空串关闭落盘 |
+
+### 端点
+
+- `GET /health`：返回 `{"status":"ok","pool_ready":N,"pool_size":N,"pool_in_use":N,"upstream_last_ok_at":"...","stale_served_total":N,"cache_dir":"..."}`。
+- `GET /api/tdx-kline?code=&start=&end=&limit=&volume_unit=`：
+  - `code`：全码（`sh600000` / `sz000001` / `bj920001`）或 6 位纯数字（按前缀推断市场，推断不到时回退探测其余市场；`92` 段归北交所）；
+  - `start` / `end`：`YYYY-MM-DD` 闭区间，可只给其一；不给 `start` 时取最近 `limit` 根（默认 250，最大 5000）；
+  - `volume_unit`：`shares`（默认，股）或 `lots`（手，÷1000）；
+  - 成功返回 JSON 行数组 `[{timestamp, open, close, high, low, volume, turnover}]`，`timestamp` 为北京时间当日零点毫秒；区间内无交易日返回 `200 []`；代码无任何历史返回 `404`；参数非法返回 `422`；上游失败返回 `503`；
+  - 上游失败但落盘缓存命中时返回 `200` + 旧数据，并带响应头 `X-Data-Stale: 1`、`X-Data-Date: <最后交易日>`。
+
+取数规则：显式 `start` 从 `start` 起按 `lastDate+1` 循环正向翻页；未给 `start` 按 `limit×1.6+60` 天反推
+起点后同样正向翻页，合并升序去重再裁尾部 `limit` 根；含当日根的结果短 TTL（1 分钟）缓存，不含
+当日根的结果长 TTL（最长 12 小时）缓存，进程内缓存与落盘缓存均按查询窗口隔离；同 `code` 并发请求
+经 singleflight 合并；取数并发不超过连接池大小（默认 12），启动时预热连接池。
 
 <a id="testing"></a>
 ## 测试
