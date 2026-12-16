@@ -806,13 +806,13 @@ for _, item := range items {
 go build -o tdx-kline-service.exe ./cmd/tdx-kline-service
 
 # 运行：监听地址 / 缓存目录可由环境变量覆盖
-TDX_KLINE_ADDR=127.0.0.1:9997 TDX_KLINE_CACHE_DIR=./cache ./tdx-kline-service.exe
+TDX_KLINE_ADDR=127.0.0.1:9997 TDX_KLINE_CACHE_DIR=./tdx-kline-cache ./tdx-kline-service.exe
 ```
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `TDX_KLINE_ADDR` | `127.0.0.1:9997` | HTTP 监听地址（只应绑定本机回环） |
-| `TDX_KLINE_CACHE_DIR` | exe 同级 `cache/` | 按查询窗口落盘的 JSON 缓存目录；空串关闭落盘 |
+| `TDX_KLINE_CACHE_DIR` | exe 同级 `tdx-kline-cache/` | 按查询窗口落盘的 JSON 缓存目录；空串关闭落盘 |
 
 ### 端点
 

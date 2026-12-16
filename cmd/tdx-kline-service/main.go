@@ -7,7 +7,8 @@
 //   - GET /api/tdx-kline     code=&start=&end=&limit=&volume_unit= → JSON 行数组
 //
 // 监听地址由环境变量 TDX_KLINE_ADDR 指定，默认 127.0.0.1:9997；落盘缓存目录由
-// TDX_KLINE_CACHE_DIR 指定，默认 exe 同级 cache 目录（空串关闭）。
+// TDX_KLINE_CACHE_DIR 指定，默认 exe 同级 tdx-kline-cache 目录（空串关闭）。
+// 默认目录名刻意不叫 cache：exe 放在仓库根时 `cache/` 会与 gotdx 的 Go 包目录同名。
 package main
 
 import (
@@ -45,7 +46,7 @@ func main() {
 	if cacheDir == "" {
 		exe, err := os.Executable()
 		if err == nil {
-			cacheDir = filepath.Join(filepath.Dir(exe), "cache")
+			cacheDir = filepath.Join(filepath.Dir(exe), "tdx-kline-cache")
 		}
 	}
 
