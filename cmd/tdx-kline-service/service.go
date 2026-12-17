@@ -83,9 +83,10 @@ type klineService struct {
 
 // memEntry 是缓存的一条合并结果（整段已排序去重的日线，shares 口径 + 元信息）。
 type memEntry struct {
-	bars     []klineRow
-	fetched  time.Time
-	hasToday bool
+	bars    []klineRow
+	fetched time.Time
+	// expires 是进程内缓存过期时刻（取数时按 cacheTTL 算好；落盘缓存读回的条目不用它）。
+	expires time.Time
 }
 
 // newKlineService 构造服务；cacheDir 为空时禁用落盘缓存；poolSize 决定取数并发上限
@@ -205,11 +206,16 @@ func (s *klineService) Handle(ctx context.Context, q klineQuery) (rows []klineRo
 		if entry := s.cacheGet(key); entry != nil {
 			return entry, nil
 		}
-		bars, hasToday, ferr := s.fetchWithBudget(ctx, q)
+		bars, ferr := s.fetchWithBudget(ctx, q)
 		if ferr != nil {
 			return nil, ferr
 		}
-		entry := &memEntry{bars: bars, fetched: s.now(), hasToday: hasToday}
+		now := s.now()
+		entry := &memEntry{
+			bars:    bars,
+			fetched: now,
+			expires: now.Add(s.cacheTTL(now, q.endYMD)),
+		}
 		s.cachePut(key, entry)
 		s.markOK()
 		s.persist(key, entry)
@@ -287,20 +293,42 @@ func (s *klineService) finish(bars []klineRow, q klineQuery) []klineRow {
 	return out
 }
 
+// cacheTTL 决定一次成功取数结果的进程内缓存时长。
+//
+// 不能只看「结果里有没有当日根」：竞价前（约 09:15 前）当日根尚未出现，若按
+// 「不含当日根 → 长 TTL」缓存，会把末根是昨日的结果缓存 12 小时，整天看不到
+// 当天新根；反过来收盘后当日根已定型，若因「含当日根 → 1 分钟」一直重取，
+// 盘后每个窗口每分钟都会打一次上游。因此按窗口与时间判断：
+//
+//   - 请求窗口结束日早于今天（历史区间）：数据不会变，长 TTL；
+//   - 窗口覆盖到今天：工作日 00:00–16:00 一律短 TTL（竞价前、盘中、盘后定价
+//     交易 15:05~15:30 数值都可能变）；工作日 16:00 后与周末视为已定型，长 TTL。
+//
+// 注：未接入交易日历，工作日节假日按短 TTL 保守处理（只影响请求频率，不影响
+// 正确性）。16:00 阈值按「收盘后采样到 16:00」的保守口径取，后续实测确认当日
+// 终值稳定时间后可收紧。
+func (s *klineService) cacheTTL(fetched time.Time, endYMD uint32) time.Duration {
+	local := fetched.In(beijing)
+	today := ymdOf(local)
+	if endYMD != 0 && endYMD < today {
+		return s.longTTL
+	}
+	wd := local.Weekday()
+	if wd == time.Saturday || wd == time.Sunday {
+		return s.longTTL
+	}
+	if local.Hour() < 16 {
+		return s.memTTL
+	}
+	return s.longTTL
+}
+
 // cacheGet 返回未过期的进程内缓存条目。
 func (s *klineService) cacheGet(key string) *memEntry {
 	s.mu.Lock()
 	e := s.mem[key]
 	s.mu.Unlock()
-	if e == nil {
-		return nil
-	}
-	ttl := s.longTTL
-	if e.hasToday {
-		// 含当日根（可能盘中），一律短 TTL——收盘终值未确认前不做长缓存。
-		ttl = s.memTTL
-	}
-	if s.now().Sub(e.fetched) > ttl {
+	if e == nil || s.now().After(e.expires) {
 		return nil
 	}
 	return e
@@ -336,7 +364,7 @@ func (s *klineService) stats() (lastOK time.Time, staleServed int64) {
 }
 
 // fetchWithBudget 在超时预算内执行翻页取数（含重试与并发许可）。
-func (s *klineService) fetchWithBudget(ctx context.Context, q klineQuery) ([]klineRow, bool, error) {
+func (s *klineService) fetchWithBudget(ctx context.Context, q klineQuery) ([]klineRow, error) {
 	// context 的 Deadline 覆盖整个请求：排队 + 翻页 + 重试。
 	cctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -345,13 +373,13 @@ func (s *klineService) fetchWithBudget(ctx context.Context, q klineQuery) ([]kli
 	select {
 	case s.sem <- struct{}{}:
 	case <-cctx.Done():
-		return nil, false, &httpError{kind: errUpstream, detail: "请求排队超时"}
+		return nil, &httpError{kind: errUpstream, detail: "请求排队超时"}
 	}
 	defer func() { <-s.sem }()
 
 	bars, err := s.fetchWithRetry(cctx, q)
 	if err != nil {
-		return nil, false, classifyUpstream(err)
+		return nil, classifyUpstream(err)
 	}
 	// 未给 start 且返回不足 limit 根时，可能是估算窗口不够长（长期停牌等）——向前放宽一次。
 	if !q.hasExplicit && len(bars) < q.limit && len(bars) > 0 {
@@ -359,9 +387,7 @@ func (s *klineService) fetchWithBudget(ctx context.Context, q klineQuery) ([]kli
 			bars = wide
 		}
 	}
-	rows := buildRows(bars)
-	hasToday := len(bars) > 0 && bars[len(bars)-1].DateNum == q.endOfNow
-	return rows, hasToday, nil
+	return buildRows(bars), nil
 }
 
 // classifyUpstream 把取数错误归类为 404 / 503。

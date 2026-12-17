@@ -443,6 +443,83 @@ func TestServiceTodayBarShortCacheAndNotStripped(t *testing.T) {
 	}
 }
 
+// 竞价前（当日根尚未出现）的结果不能长缓存：否则开盘后整天看不到当天新根。
+func TestServicePreOpenNoTodayBarShortCached(t *testing.T) {
+	src := newFakeSource()
+	src.put("sz000001", mkDaily(20261215, 2)...) // 12-15、12-16，今天根尚未出现
+	svc := newTestService(src)
+	preOpen := time.Date(2026, 12, 17, 8, 0, 0, 0, beijing)
+	svc.now = func() time.Time { return preOpen }
+	q, _ := parseQuery("sz000001", "", "", "", "", preOpen)
+	rows, _, _, err := svc.Handle(context.Background(), q)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("pre-open rows=%d err=%v", len(rows), err)
+	}
+	callsAfterFirst := src.calls
+	// 2 分钟后今天根出现（模拟 09:15 竞价数据落库）：必须重取而不是命中长缓存。
+	src.put("sz000001", mkDaily(20261215, 3)...)
+	svc.now = func() time.Time { return preOpen.Add(2 * time.Minute) }
+	rows2, _, _, err := svc.Handle(context.Background(), q)
+	if err != nil || len(rows2) != 3 || src.calls == callsAfterFirst {
+		t.Fatalf("pre-open result must be short-cached: calls=%d (was %d) rows=%d err=%v",
+			src.calls, callsAfterFirst, len(rows2), err)
+	}
+}
+
+// 收盘后（16:00 后）当日根已定型：即使含当日根也应长缓存，不在盘后每分钟重打上游。
+func TestServiceAfterCloseTodayBarLongCached(t *testing.T) {
+	src := newFakeSource()
+	src.put("sz000001", mkDaily(20261215, 3)...)
+	svc := newTestService(src)
+	afterClose := time.Date(2026, 12, 17, 16, 30, 0, 0, beijing)
+	svc.now = func() time.Time { return afterClose }
+	q, _ := parseQuery("sz000001", "2026-12-15", "2026-12-17", "", "", afterClose)
+	if _, _, _, err := svc.Handle(context.Background(), q); err != nil {
+		t.Fatal(err)
+	}
+	callsAfterFirst := src.calls
+	// 4 小时后仍在长 TTL 内：命中缓存，返回旧值（不为测试值变化所动）。
+	src.put("sz000001", append(mkDaily(20261215, 2), mkBar(20261217, 99, 1, 1))...)
+	svc.now = func() time.Time { return afterClose.Add(4 * time.Hour) }
+	rows, _, _, err := svc.Handle(context.Background(), q)
+	if err != nil || len(rows) != 3 || rows[2].Close != 10 || src.calls != callsAfterFirst {
+		t.Fatalf("expected long cache hit after close: calls=%d (was %d) rows=%v err=%v",
+			src.calls, callsAfterFirst, rows, err)
+	}
+	// 13 小时后长 TTL 过期：重新取数拿到新值。
+	svc.now = func() time.Time { return afterClose.Add(13 * time.Hour) }
+	rows2, _, _, err := svc.Handle(context.Background(), q)
+	if err != nil || len(rows2) != 3 || rows2[2].Close != 99 {
+		t.Fatalf("expected refetch after long TTL expired: rows=%v err=%v", rows2, err)
+	}
+}
+
+func TestCacheTTLPolicy(t *testing.T) {
+	svc := newTestService(newFakeSource())
+	day := func(y, m, d, h, min int) time.Time {
+		return time.Date(y, time.Month(m), d, h, min, 0, 0, beijing)
+	}
+	cases := []struct {
+		name string
+		at   time.Time
+		end  uint32
+		want time.Duration
+	}{
+		{"工作日早盘 covering today", day(2026, 12, 17, 10, 0), 0, svc.memTTL},
+		{"工作日 15:59 covering today", day(2026, 12, 17, 15, 59), 0, svc.memTTL},
+		{"工作日 16:00 covering today", day(2026, 12, 17, 16, 0), 0, svc.longTTL},
+		{"工作日早盘 历史区间", day(2026, 12, 17, 10, 0), 20261216, svc.longTTL},
+		{"工作日盘后 显式 end=今天", day(2026, 12, 17, 16, 0), 20261217, svc.longTTL},
+		{"周六 covering today", day(2026, 12, 19, 10, 0), 0, svc.longTTL},
+		{"周日 历史区间", day(2026, 12, 20, 10, 0), 20261218, svc.longTTL},
+	}
+	for _, tc := range cases {
+		if got := svc.cacheTTL(tc.at, tc.end); got != tc.want {
+			t.Errorf("%s: cacheTTL=%v want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestHTTPHandlerStatusMapping(t *testing.T) {
 	src := newFakeSource()
 	src.put("sz000001", mkBar(20261216, 11, 1000, 10000))
