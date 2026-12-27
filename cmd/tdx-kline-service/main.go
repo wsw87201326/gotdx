@@ -1,10 +1,11 @@
 // Command tdx-kline-service 是 data-capture 的日线 sidecar：把 gotdx 主站未复权日线
-// （StockHistoryKLine，自动正向翻页）包成两个本地 HTTP 端点，供 data-capture 的
-// /api/tdx-kline 透传改造后调用。
+// （StockHistoryKLine，自动正向翻页）包成本地 HTTP 端点，供 data-capture 的
+// /api/tdx-kline 透传改造后调用；另附个股分时端点（当日实时 / 历史交易日）。
 //
 // 端点：
 //   - GET /health            存活探针（含连接池就绪度、最近成功时间、陈旧服务次数）
 //   - GET /api/tdx-kline     code=&start=&end=&limit=&volume_unit= → JSON 行数组
+//   - GET /api/tdx-minute    code=&date=&volume_unit= → {code,date,pre_close,points}
 //
 // 监听地址由环境变量 TDX_KLINE_ADDR 指定，默认 127.0.0.1:9997；落盘缓存目录由
 // TDX_KLINE_CACHE_DIR 指定，默认 exe 同级 tdx-kline-cache 目录（空串关闭）。
@@ -32,6 +33,7 @@ const defaultAddr = "127.0.0.1:9997"
 // app 持有服务与其依赖，供 handler 使用。
 type app struct {
 	svc     *klineService
+	minute  *minuteService
 	client  *gotdx.Client
 	cacheOK bool
 }
@@ -57,8 +59,14 @@ func main() {
 	)
 	defer client.Disconnect()
 
-	svc := newKlineService(&gotdxSource{client: client}, cacheDir, poolSize)
-	a := &app{svc: svc, client: client, cacheOK: cacheDir != ""}
+	src := &gotdxSource{client: client}
+	svc := newKlineService(src, cacheDir, poolSize)
+	a := &app{
+		svc:     svc,
+		minute:  newMinuteService(svc, src),
+		client:  client,
+		cacheOK: cacheDir != "",
+	}
 
 	// 预热连接池：Connect 幂等建池（同步只建 1 条），余量由后台补建循环每秒补齐；
 	// 等池补满（或超时 15 秒）后再对外放流量，避免冷池并发打满时触发 no available connection。
@@ -67,6 +75,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", a.handleHealth)
 	mux.HandleFunc("/api/tdx-kline", a.handleKline)
+	mux.HandleFunc("/api/tdx-minute", a.handleMinute)
 
 	log.Printf("tdx-kline-service listening on http://%s cache=%q pool=%d", addr, cacheDir, poolSize)
 	if err := http.ListenAndServe(addr, mux); err != nil {
@@ -152,6 +161,37 @@ func writeKlineError(w http.ResponseWriter, err error) {
 	default:
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 	}
+}
+
+// handleMinute 是 GET /api/tdx-minute：解析参数、调用分时服务、映射状态码。
+//
+// 状态码：200（含空 points，今天开盘前）/ 400 / 404（无数据）/ 422（参数非法）/ 503（上游失败）。
+func (a *app) handleMinute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	q := r.URL.Query()
+	mq, err := parseMinuteQuery(q.Get("code"), q.Get("date"), q.Get("volume_unit"), a.svc.now())
+	if err != nil {
+		writeMinuteError(w, err)
+		return
+	}
+	resp, err := a.minute.Handle(r.Context(), mq)
+	if err != nil {
+		writeMinuteError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// writeMinuteError 是分时端点的错误映射：404 带具体文案（哪一天无数据），其余同日线。
+func writeMinuteError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errNotFound) {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeKlineError(w, err)
 }
 
 // writeJSON 写 JSON 响应（Content-Type application/json; charset=utf-8）。
